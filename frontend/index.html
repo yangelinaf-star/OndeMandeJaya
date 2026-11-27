@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Onde Mande Jaya | Pindai Menu</title>
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <header class="top"><strong>Onde Mande Jaya</strong><button id="cart-nav">Keranjang (0)</button></header>
+  <main>
+    <p class="eyebrow">RUMAH MAKAN PADANG</p>
+    <ol class="steps" aria-label="Tahapan">
+      <li data-step="scan">Pindai</li><li data-step="result">Cek hasil</li><li data-step="cart">Keranjang</li><li data-step="payment">Bayar</li><li data-step="done">Selesai</li>
+    </ol>
+    <!-- Each section is one screen. JavaScript shows only the active section. -->
+    <section id="scan">
+      <h1 tabindex="-1">Pindai menu</h1>
+      <p>Arahkan kamera ke satu hidangan, lalu periksa hasilnya.</p>
+      <div class="viewfinder">
+        <video id="preview" autoplay muted playsinline hidden></video>
+        <div id="camera-placeholder">Pratinjau kamera</div>
+      </div>
+      <div class="actions">
+        <button id="camera">Aktifkan kamera</button>
+        <button id="capture" class="primary" disabled>Ambil foto</button>
+        <label class="button" for="upload">Pilih foto</label>
+        <input type="file" id="upload" accept="image/*" class="visually-hidden">
+      </div>
+      <div id="demo-controls" class="demo">
+        <label for="sample">Hidangan contoh</label>
+        <select id="sample"></select>
+        <button id="demo">Coba contoh</button>
+      </div>
+      <p id="scan-message" role="status"></p>
+    </section>
+    <section id="result" hidden>
+      <h1 tabindex="-1">Cek hasil</h1>
+      <img id="result-photo" alt="Foto yang dipindai" hidden>
+      <h2 id="dish-name"></h2>
+      <p id="dish-price"></p>
+      <p id="result-note"></p>
+      <div class="actions"><button data-go="scan">Pindai ulang</button><button class="primary" id="add">Tambah ke keranjang</button></div>
+    </section>
+    <section id="cart" hidden>
+      <h1 tabindex="-1">Keranjang</h1>
+      <ul id="items" class="items"></ul>
+      <p id="empty">Keranjang masih kosong.</p>
+      <div class="total"><span>Total</span><strong id="cart-total"></strong></div>
+      <div class="actions"><button data-go="scan">Pindai lagi</button><button id="checkout" class="primary" data-go="payment">Lanjut bayar</button></div>
+    </section>
+    <section id="payment" hidden>
+      <h1 tabindex="-1">Simulasi pembayaran</h1>
+      <p>Ini pembayaran demo. Tidak ada uang yang ditagih.</p>
+      <div class="total"><span>Total</span><strong id="payment-total"></strong></div>
+      <div class="actions"><button data-go="cart">Kembali</button><button id="fail">Simulasikan gagal</button><button id="pay" class="primary">Simulasikan berhasil</button></div>
+      <p id="payment-message" role="status"></p>
+    </section>
+    <section id="done" hidden>
+      <h1 tabindex="-1">Pesanan demo selesai</h1>
+      <p id="receipt"></p>
+      <button class="primary" data-go="scan">Mulai pesanan baru</button>
+    </section>
+  </main>
+</body>
+</html>
