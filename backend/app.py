@@ -1,234 +1,403 @@
+"""Flask backend application for PadangScan AI."""
 
-from flask import Flask, request, jsonify
-from flask_cors import CORS
+from __future__ import annotations
+
+import json
+import logging
 import sqlite3
+from pathlib import Path
 
-from database import (
-    initialize_database,
-    get_connection
+from flask import Flask, jsonify, request, send_from_directory
+from flask_cors import CORS
+from werkzeug.utils import secure_filename
+
+from config import MAX_UPLOAD_BYTES, PROJECT_ROOT, get_cors_origins
+from database import fetch_active_menus, get_connection, initialize_database
+from detection import (
+    DetectionValidationError,
+    ModelNotAvailableError,
+    get_model_status,
+    predict_image_bytes,
+    validate_detections_payload,
 )
+from food_mapping import find_missing_menu_targets
+from pricing import calculate_detection_pricing, calculate_price
 
-from pricing import calculate_price
-
-
-app = Flask(__name__)
-CORS(app)
-
-
-# =========================
-# HOME / TEST BACKEND
-# =========================
-
-@app.route("/", methods=["GET"])
-def home():
-    return jsonify({
-        "message": "PadangScan AI Backend is Running!",
-        "status": "success"
-    })
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("padangscan")
 
 
-# =========================
-# GET ALL MENU
-# =========================
+def create_app(db_path: Path | str | None = None, init_db: bool = True) -> Flask:
+    """Create and configure the PadangScan AI Flask application."""
+    app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
+    app.config["DB_PATH"] = db_path
 
-@app.route("/api/menu", methods=["GET"])
-def get_menu():
-    conn = get_connection()
-    cursor = conn.cursor()
+    CORS(app, resources={r"/api/*": {"origins": get_cors_origins()}})
 
-    cursor.execute("SELECT * FROM menu ORDER BY name")
+    if init_db:
+        try:
+            initialize_database(db_path)
+        except sqlite3.Error:
+            logger.exception("Gagal menginisialisasi database saat startup.")
 
-    menus = [dict(row) for row in cursor.fetchall()]
+    def _get_db():
+        return get_connection(app.config.get("DB_PATH"))
 
-    conn.close()
+    # =========================
+    # HOME / HEALTH CHECK
+    # =========================
 
-    return jsonify(menus)
+    @app.route("/", methods=["GET"])
+    def home():
+        model_info = get_model_status()
+        return jsonify(
+            {
+                "message": "PadangScan AI Backend is Running!",
+                "status": "success",
+                "model_ready": model_info["model_ready"],
+            }
+        )
 
+    # =========================
+    # FRONTEND STATIC SERVING
+    # =========================
 
-# =========================
-# ADD NEW MENU
-# =========================
+    frontend_dir = PROJECT_ROOT / "frontend"
 
-@app.route("/api/menu", methods=["POST"])
-def add_menu():
-    data = request.get_json(silent=True) or {}
+    @app.route("/ui", methods=["GET"])
+    @app.route("/ui/", methods=["GET"])
+    def serve_frontend_index():
+        if not (frontend_dir / "index.html").exists():
+            return jsonify({"error": "Frontend belum tersedia."}), 404
+        return send_from_directory(str(frontend_dir), "index.html")
 
-    name = data.get("name")
-    price = data.get("price")
+    @app.route("/ui/<path:filename>", methods=["GET"])
+    def serve_frontend_asset(filename: str):
+        if not frontend_dir.exists():
+            return jsonify({"error": "Frontend belum tersedia."}), 404
+        return send_from_directory(str(frontend_dir), filename)
 
-    if not isinstance(name, str) or not name.strip():
-        return jsonify({"error": "Nama makanan wajib diisi"}), 400
+    # =========================
+    # MENU ENDPOINTS
+    # =========================
 
-    if type(price) is not int or price < 0:
-        return jsonify({"error": "Harga harus berupa angka positif"}), 400
+    @app.route("/api/menu", methods=["GET"])
+    def get_menu():
+        conn = _get_db()
+        try:
+            menus = fetch_active_menus(conn)
+            return jsonify(menus)
+        finally:
+            conn.close()
 
-    conn = get_connection()
+    @app.route("/api/menu", methods=["POST"])
+    def add_menu():
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "Format JSON tidak valid."}), 400
 
-    try:
-        cursor = conn.cursor()
+        name = data.get("name")
+        price = data.get("price")
 
-        cursor.execute("""
-            INSERT INTO menu (name, price)
-            VALUES (?, ?)
-        """, (name.strip(), price))
+        if not isinstance(name, str) or not name.strip():
+            return jsonify({"error": "Nama makanan wajib diisi."}), 400
 
-        conn.commit()
+        if isinstance(price, bool) or not isinstance(price, int) or price < 0:
+            return jsonify({"error": "Harga harus berupa angka bulat positif."}), 400
 
-        return jsonify({
-            "message": "Menu berhasil ditambahkan"
-        }), 201
+        conn = _get_db()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO menu (name, price, is_active)
+                VALUES (?, ?, 1)
+                """,
+                (name.strip(), price),
+            )
+            conn.commit()
+            return jsonify(
+                {
+                    "message": "Menu berhasil ditambahkan.",
+                    "id": cursor.lastrowid,
+                }
+            ), 201
+        except sqlite3.IntegrityError:
+            return jsonify({"error": "Nama makanan sudah tersedia."}), 409
+        finally:
+            conn.close()
 
-    except sqlite3.IntegrityError:
-        return jsonify({
-            "error": "Nama makanan sudah tersedia"
-        }), 409
+    @app.route("/api/menu/<int:menu_id>", methods=["PUT"])
+    def update_menu(menu_id: int):
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "Format JSON tidak valid."}), 400
 
-    finally:
-        conn.close()
+        price = data.get("price")
+        if isinstance(price, bool) or not isinstance(price, int) or price < 0:
+            return jsonify({"error": "Harga tidak valid."}), 400
 
+        conn = _get_db()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                UPDATE menu
+                SET price = ?
+                WHERE id = ?
+                """,
+                (price, menu_id),
+            )
+            conn.commit()
+            updated = cursor.rowcount
+        finally:
+            conn.close()
 
-# =========================
-# UPDATE FOOD PRICE
-# =========================
+        if updated == 0:
+            return jsonify({"error": "Menu tidak ditemukan."}), 404
 
-@app.route("/api/menu/<int:menu_id>", methods=["PUT"])
-def update_menu(menu_id):
-    data = request.get_json(silent=True) or {}
+        return jsonify({"message": "Harga berhasil diperbarui."})
 
-    price = data.get("price")
+    # =========================
+    # AI DETECTION & PRICING
+    # =========================
 
-    if type(price) is not int or price < 0:
-        return jsonify({"error": "Harga tidak valid"}), 400
+    @app.route("/api/detect/status", methods=["GET"])
+    def detect_status():
+        status_info = get_model_status()
+        missing_targets: dict[str, list[str]] = {}
+        conn = _get_db()
+        try:
+            active_names = {row["name"] for row in fetch_active_menus(conn)}
+            missing_targets = find_missing_menu_targets(active_names)
+        finally:
+            conn.close()
 
-    conn = get_connection()
-    cursor = conn.cursor()
+        return jsonify(
+            {
+                "status": "success",
+                **status_info,
+                "missing_menu_targets": missing_targets,
+            }
+        )
 
-    cursor.execute("""
-        UPDATE menu
-        SET price = ?
-        WHERE id = ?
-    """, (price, menu_id))
+    @app.route("/api/detect", methods=["POST"])
+    def detect_food():
+        content_type = (request.content_type or "").lower()
 
-    conn.commit()
+        # Mode 1: Upload gambar untuk inferensi YOLO11n-seg
+        if "multipart/form-data" in content_type or request.files:
+            uploaded = request.files.get("image") or request.files.get("file")
+            if uploaded is None or not uploaded.filename:
+                return jsonify(
+                    {"error": "File gambar wajib dikirim pada field 'image'."}
+                ), 400
 
-    updated = cursor.rowcount
-    conn.close()
+            safe_name = secure_filename(uploaded.filename)
+            if not safe_name:
+                return jsonify({"error": "Nama file gambar tidak valid."}), 400
 
-    if updated == 0:
-        return jsonify({"error": "Menu tidak ditemukan"}), 404
+            raw_threshold = request.form.get("confidence_threshold")
+            threshold_val = None
+            if raw_threshold not in (None, ""):
+                try:
+                    threshold_val = float(raw_threshold)
+                except ValueError:
+                    return jsonify(
+                        {"error": "confidence_threshold harus berupa angka."}
+                    ), 400
 
-    return jsonify({
-        "message": "Harga berhasil diperbarui"
-    })
+            selected_menus = None
+            raw_selected = request.form.get("selected_menus")
+            if raw_selected:
+                try:
+                    selected_menus = json.loads(raw_selected)
+                except json.JSONDecodeError:
+                    return jsonify(
+                        {"error": "Format JSON selected_menus tidak valid."}
+                    ), 400
 
+            image_bytes = uploaded.read()
+            inference = predict_image_bytes(
+                image_bytes=image_bytes,
+                filename=safe_name,
+                threshold=threshold_val,
+                include_preview=True,
+            )
+            validated = validate_detections_payload(
+                {"detections": inference["detections"]},
+                threshold=threshold_val,
+            )
+            pricing_result = calculate_detection_pricing(
+                validated,
+                selected_menus=selected_menus,
+                db_path=app.config.get("DB_PATH"),
+            )
+            return jsonify(
+                {
+                    **pricing_result,
+                    "source": "yolo_image",
+                    "threshold_used": validated["threshold_used"],
+                    "has_segmentation_masks": inference["has_segmentation_masks"],
+                    "annotated_image": inference["annotated_image"],
+                }
+            )
 
-# =========================
-# CALCULATE FOOD PRICE
-# =========================
+        # Mode 2: Payload JSON hasil deteksi AI
+        data = request.get_json(silent=True)
+        if data is None:
+            return jsonify(
+                {"error": "Body request harus berupa JSON valid atau multipart file gambar."}
+            ), 400
 
-@app.route("/api/calculate", methods=["POST"])
-def calculate():
-    data = request.get_json(silent=True) or {}
-    items = data.get("items")
+        threshold_val = data.get("confidence_threshold") if isinstance(data, dict) else None
+        selected_menus = data.get("selected_menus") if isinstance(data, dict) else None
 
-    if not isinstance(items, list) or not items:
-        return jsonify({
-            "error": "Daftar makanan tidak boleh kosong"
-        }), 400
+        validated = validate_detections_payload(data, threshold=threshold_val)
+        pricing_result = calculate_detection_pricing(
+            validated,
+            selected_menus=selected_menus,
+            db_path=app.config.get("DB_PATH"),
+        )
+        return jsonify(
+            {
+                **pricing_result,
+                "source": "json_detections",
+                "threshold_used": validated["threshold_used"],
+            }
+        )
 
-    try:
-        result = calculate_price(items)
+    # =========================
+    # CALCULATE & CHECKOUT
+    # =========================
 
-        return jsonify({
-            "message": "Harga berhasil dihitung",
-            **result
-        })
+    @app.route("/api/calculate", methods=["POST"])
+    def calculate():
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "Format JSON tidak valid."}), 400
 
-    except ValueError as error:
-        return jsonify({
-            "error": str(error)
-        }), 400
+        items = data.get("items")
+        try:
+            result = calculate_price(items, db_path=app.config.get("DB_PATH"))
+            return jsonify({"message": "Harga berhasil dihitung", **result})
+        except ValueError as error:
+            return jsonify({"error": str(error)}), 400
 
+    @app.route("/api/checkout", methods=["POST"])
+    def checkout():
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "Format JSON tidak valid."}), 400
 
-# =========================
-# CHECKOUT AND SAVE TRANSACTION
-# =========================
+        items = data.get("items")
+        try:
+            result = calculate_price(items, db_path=app.config.get("DB_PATH"))
+        except ValueError as error:
+            return jsonify({"error": str(error)}), 400
 
-@app.route("/api/checkout", methods=["POST"])
-def checkout():
-    data = request.get_json(silent=True) or {}
-    items = data.get("items")
+        conn = _get_db()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO transactions (total_price)
+                VALUES (?)
+                """,
+                (result["total_price"],),
+            )
+            transaction_id = cursor.lastrowid
 
-    if not isinstance(items, list) or not items:
-        return jsonify({
-            "error": "Tidak ada makanan untuk checkout"
-        }), 400
+            for item in result["items"]:
+                cursor.execute(
+                    """
+                    INSERT INTO transaction_items
+                    (transaction_id, menu_id, quantity, subtotal)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        transaction_id,
+                        item["menu_id"],
+                        item["quantity"],
+                        item["subtotal"],
+                    ),
+                )
 
-    try:
-        result = calculate_price(items)
+            conn.commit()
+            return jsonify(
+                {
+                    "message": "Transaksi berhasil disimpan.",
+                    "transaction_id": transaction_id,
+                    "items": result["items"],
+                    "total": result["total"],
+                    "total_price": result["total_price"],
+                }
+            ), 201
+        except sqlite3.Error:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
-        conn = get_connection()
-        cursor = conn.cursor()
+    @app.route("/api/transactions", methods=["GET"])
+    def get_transactions():
+        conn = _get_db()
+        try:
+            rows = conn.execute(
+                """
+                SELECT
+                    t.id,
+                    t.total_price,
+                    t.created_at,
+                    COALESCE(SUM(ti.quantity), 0) AS total_items
+                FROM transactions t
+                LEFT JOIN transaction_items ti ON ti.transaction_id = t.id
+                GROUP BY t.id
+                ORDER BY t.id DESC
+                """
+            ).fetchall()
+            return jsonify([dict(row) for row in rows])
+        finally:
+            conn.close()
 
-        cursor.execute("""
-            INSERT INTO transactions (total_price)
-            VALUES (?)
-        """, (result["total"],))
+    # =========================
+    # ERROR HANDLERS
+    # =========================
 
-        transaction_id = cursor.lastrowid
-
-        for item in result["items"]:
-            cursor.execute("""
-                INSERT INTO transaction_items
-                (transaction_id, menu_id, quantity, subtotal)
-                VALUES (?, ?, ?, ?)
-            """, (
-                transaction_id,
-                item["menu_id"],
-                item["quantity"],
-                item["subtotal"]
-            ))
-
-        conn.commit()
-        conn.close()
-
-        return jsonify({
-            "message": "Transaksi berhasil disimpan",
-            "transaction_id": transaction_id,
-            "items": result["items"],
-            "total": result["total"]
-        }), 201
-
-    except ValueError as error:
+    @app.errorhandler(DetectionValidationError)
+    def handle_detection_validation_error(error):
         return jsonify({"error": str(error)}), 400
 
+    @app.errorhandler(ModelNotAvailableError)
+    def handle_model_not_available(error):
+        return jsonify({"error": str(error), "model_ready": False}), 503
 
-# =========================
-# GET TRANSACTION HISTORY
-# =========================
+    @app.errorhandler(413)
+    def handle_file_too_large(_error):
+        max_mb = MAX_UPLOAD_BYTES // (1024 * 1024)
+        return jsonify(
+            {"error": f"Ukuran upload melebihi batas maksimum {max_mb} MB."}
+        ), 413
 
-@app.route("/api/transactions", methods=["GET"])
-def get_transactions():
-    conn = get_connection()
-    cursor = conn.cursor()
+    @app.errorhandler(sqlite3.Error)
+    def handle_database_error(error):
+        logger.exception("Kesalahan database SQLite: %s", error)
+        return jsonify(
+            {"error": "Terjadi gangguan pada layanan database."}
+        ), 503
 
-    cursor.execute("""
-        SELECT * FROM transactions
-        ORDER BY created_at DESC
-    """)
+    @app.errorhandler(Exception)
+    def handle_unexpected_error(error):
+        logger.exception("Kesalahan internal server: %s", error)
+        return jsonify(
+            {"error": "Terjadi kesalahan internal pada server."}
+        ), 500
 
-    transactions = [
-        dict(row) for row in cursor.fetchall()
-    ]
-
-    conn.close()
-
-    return jsonify(transactions)
+    return app
 
 
-# =========================
-# RUN SERVER
-# =========================
+app = create_app()
 
 if __name__ == "__main__":
-    app.run(debug=False)
+    app.run(host="127.0.0.1", port=5000, debug=False)

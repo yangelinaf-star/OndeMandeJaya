@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PadangScan AI — Kasir & Estimasi Harga Nasi Padang</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div>
+        <h1>PadangScan AI</h1>
+        <p class="subtitle">Estimasi harga makanan nasi Padang berbasis YOLO11n-seg</p>
+      </div>
+      <div class="status-group">
+        <span id="backendStatusBadge" class="badge badge-neutral">Memeriksa Backend...</span>
+        <span id="modelStatusBadge" class="badge badge-neutral">Memeriksa Model AI...</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-grid">
+    <!-- Kolom Kiri: Input Deteksi AI (Foto atau JSON) -->
+    <section class="card">
+      <div class="card-header">
+        <h2>1. Pindai Makanan</h2>
+        <div class="tab-switch" role="tablist">
+          <button type="button" class="tab-btn active" data-tab="imageTab">Upload Foto</button>
+          <button type="button" class="tab-btn" data-tab="jsonTab">Simulasi JSON AI</button>
+        </div>
+      </div>
+
+      <div id="imageTab" class="tab-panel active">
+        <label for="imageInput" class="upload-dropzone" id="dropzone">
+          <input id="imageInput" type="file" accept=".jpg,.jpeg,.png,.webp,.bmp,image/*" capture="environment" />
+          <span class="upload-title">Pilih atau seret foto piring nasi Padang</span>
+          <span class="upload-hint">Format: JPG, JPEG, PNG, WEBP, BMP (maks. 10 MB)</span>
+        </label>
+
+        <div class="control-row">
+          <label for="confidenceInput">
+            Confidence Threshold: <strong id="confidenceValue">0.25</strong>
+          </label>
+          <input id="confidenceInput" type="range" min="0.05" max="0.95" step="0.05" value="0.25" />
+        </div>
+
+        <button id="scanImageBtn" type="button" class="btn btn-primary btn-full" disabled>
+          Deteksi &amp; Hitung Estimasi
+        </button>
+
+        <div id="previewGrid" class="preview-grid hidden">
+          <div class="preview-box">
+            <h3>Foto Asli</h3>
+            <img id="originalPreview" alt="Preview foto asli" />
+          </div>
+          <div id="annotatedBox" class="preview-box hidden">
+            <h3>Hasil Segmentasi AI</h3>
+            <img id="annotatedPreview" alt="Preview hasil segmentasi AI" />
+          </div>
+        </div>
+      </div>
+
+      <div id="jsonTab" class="tab-panel">
+        <p class="help-text">
+          Mode ini mengirim payload JSON hasil deteksi langsung ke <code>POST /api/detect</code>,
+          berguna untuk pengujian sebelum file <code>model/best.pt</code> tersedia.
+        </p>
+        <div class="preset-row">
+          <button type="button" class="btn btn-chip" data-preset="paket_rendang">Rendang + Nasi + Sayur</button>
+          <button type="button" class="btn btn-chip" data-preset="ikan_nila">Ikan Nila + Nasi</button>
+          <button type="button" class="btn btn-chip" data-preset="ayam_perkedel">Ayam Potong 8 + Perkedel</button>
+          <button type="button" class="btn btn-chip" data-preset="gulai_cincang">Gulai Cincang</button>
+        </div>
+        <textarea id="jsonPayloadInput" rows="8" spellcheck="false">{
+  "detections": [
+    {"class_name": "rendang", "confidence": 0.94},
+    {"class_name": "nasi", "confidence": 0.92},
+    {"class_name": "daun_singkong", "confidence": 0.89},
+    {"class_name": "sambal", "confidence": 0.84}
+  ]
+}</textarea>
+        <button id="scanJsonBtn" type="button" class="btn btn-primary btn-full">
+          Uji Deteksi JSON
+        </button>
+      </div>
+
+      <div id="detectAlert" class="alert hidden"></div>
+    </section>
+
+    <!-- Kolom Kanan: Hasil Deteksi, Konfirmasi Kasir & Checkout -->
+    <section class="card">
+      <div class="card-header">
+        <h2>2. Rincian Deteksi &amp; Harga</h2>
+        <span id="confirmationBadge" class="badge badge-neutral">Menunggu Input</span>
+      </div>
+
+      <div id="warningsBox" class="alert alert-warning hidden"></div>
+
+      <div id="detectionEmptyState" class="empty-state">
+        Unggah foto makanan atau jalankan simulasi JSON untuk melihat hasil deteksi dan estimasi paket.
+      </div>
+
+      <div id="detectionResultsWrapper" class="hidden">
+        <div id="packageSummaryBox" class="package-summary hidden"></div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Kelas AI</th>
+                <th>Menu / Varian</th>
+                <th>Conf.</th>
+                <th>Qty</th>
+                <th>Subtotal</th>
+              </tr>
+            </thead>
+            <tbody id="detectedTableBody"></tbody>
+          </table>
+        </div>
+        <div class="total-bar">
+          <span>Estimasi Total AI:</span>
+          <strong id="aiEstimatedTotal">-</strong>
+        </div>
+      </div>
+
+      <hr class="divider" />
+
+      <div class="card-header">
+        <h2>3. Keranjang Kasir &amp; Checkout</h2>
+      </div>
+
+      <div class="manual-add-row">
+        <select id="menuSelect">
+          <option value="">Memuat daftar menu...</option>
+        </select>
+        <input id="manualQtyInput" type="number" min="1" value="1" aria-label="Jumlah" />
+        <button id="addMenuBtn" type="button" class="btn btn-secondary">Tambah</button>
+      </div>
+
+      <div id="cartEmptyState" class="empty-state">
+        Belum ada item di keranjang kasir.
+      </div>
+
+      <div id="cartWrapper" class="hidden">
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Menu</th>
+                <th>Harga</th>
+                <th>Qty</th>
+                <th>Subtotal</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="cartTableBody"></tbody>
+          </table>
+        </div>
+        <div class="total-bar">
+          <span>Total Pembayaran (DB):</span>
+          <strong id="cartTotalValue">Rp0</strong>
+        </div>
+        <div class="action-row">
+          <button id="recalculateBtn" type="button" class="btn btn-secondary">Hitung Ulang</button>
+          <button id="checkoutBtn" type="button" class="btn btn-success">Simpan Transaksi</button>
+        </div>
+      </div>
+
+      <div id="checkoutAlert" class="alert hidden"></div>
+    </section>
+
+    <!-- Bagian Bawah: Daftar Menu & Riwayat Transaksi -->
+    <section class="card full-span">
+      <div class="card-header">
+        <h2>Riwayat Transaksi Terbaru</h2>
+        <button id="refreshTransactionsBtn" type="button" class="btn btn-secondary">Muat Ulang</button>
+      </div>
+      <div id="transactionsEmptyState" class="empty-state">Belum ada transaksi tersimpan.</div>
+      <div id="transactionsWrapper" class="table-scroll hidden">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Waktu</th>
+              <th>Jumlah Item</th>
+              <th>Total</th>
+            </tr>
+          </thead>
+          <tbody id="transactionsTableBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
