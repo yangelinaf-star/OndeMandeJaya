@@ -1,42 +1,83 @@
-// A tiny local web server using only Node's built-in modules.
 import http from "node:http";
-import { readFile } from "node:fs/promises";
-
-import { menu } from "./menu.js";
+import https from "node:https";
+import { open } from "node:fs/promises";
+import { pipeline } from "node:stream/promises";
 
 const port = Number(process.env.PORT || 5173);
 const host = process.env.HOST || "localhost";
+const backendUrl = new URL(process.env.BACKEND_URL || "http://127.0.0.1:5000");
+const backend = backendUrl.protocol === "https:" ? https : http;
+
 const files = new Map([
-  ["/", ["index.html", "text/html"]],
-  ["/index.html", ["index.html", "text/html"]],
-  ["/style.css", ["style.css", "text/css"]],
-  ["/app.js", ["app.js", "text/javascript"]],
-  ["/menu.js", ["menu.js", "text/javascript"]],
-  ["/recognition.js", ["recognition.js", "text/javascript"]],
+  ["/", ["index.html", "text/html; charset=utf-8"]],
+  ["/index.html", ["index.html", "text/html; charset=utf-8"]],
+  ["/style.css", ["style.css", "text/css; charset=utf-8"]],
+  ["/app.js", ["app.js", "text/javascript; charset=utf-8"]],
+  ["/menu.js", ["menu.js", "text/javascript; charset=utf-8"]],
+  ["/recognition.js", ["recognition.js", "text/javascript; charset=utf-8"]],
+  ["/sample-padang.jpg", ["sample-padang.jpg", "image/jpeg"]],
+  ["/models/best.onnx", ["models/best.onnx", "application/octet-stream"]],
+  ["/models/manifest.json", ["models/manifest.json", "application/json; charset=utf-8"]],
 ]);
+
+for (const file of ["ort.wasm.min.mjs", "ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"]) {
+  const contentType = file.endsWith(".wasm") ? "application/wasm" : "text/javascript; charset=utf-8";
+  files.set("/runtime/" + file, ["node_modules/onnxruntime-web/dist/" + file, contentType]);
+}
+
+function proxyToBackend(req, res, url) {
+  const proxyReq = backend.request(backendUrl, {
+    path: url.pathname + url.search,
+    method: req.method,
+    headers: { ...req.headers, host: backendUrl.host },
+  }, proxyRes => {
+    res.writeHead(proxyRes.statusCode, proxyRes.headers);
+    proxyRes.on("error", () => res.destroy());
+    proxyRes.pipe(res);
+  });
+
+  proxyReq.setTimeout(65000, () => proxyReq.destroy(new Error("API timeout")));
+  proxyReq.on("error", () => {
+    if (res.destroyed) return;
+    if (res.headersSent) return res.destroy();
+    res.writeHead(502, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ error: "Backend tidak tersedia. Pastikan Flask berjalan di " + backendUrl.origin }));
+  });
+  res.on("close", () => {
+    if (!res.writableFinished) proxyReq.destroy();
+  });
+  req.on("error", () => proxyReq.destroy());
+  req.pipe(proxyReq);
+}
 
 http.createServer(async (request, response) => {
   const url = new URL(request.url, "http://localhost");
-  if (request.method === "POST" && url.pathname === "/api/mock-recognize") {
-    const dishId = url.searchParams.get("sample");
-    response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-    response.end(JSON.stringify({ dishId: Object.hasOwn(menu, dishId) ? dishId : null }));
+  if (url.pathname.startsWith("/api/")) {
+    proxyToBackend(request, response, url);
     return;
   }
-  const file = files.get(request.url.split("?")[0]);
-  if (request.method !== "GET" || !file) {
+
+  const file = files.get(url.pathname);
+  if (!["GET", "HEAD"].includes(request.method) || !file) {
     response.writeHead(404).end("Not found");
     return;
   }
+  let handle;
   try {
-    const content = await readFile(new URL(file[0], import.meta.url));
-    response.writeHead(200, { "Content-Type": file[1] + "; charset=utf-8", "Cache-Control": "no-store" });
-    response.end(content);
-  } catch {
-    response.writeHead(500).end("Could not load file");
+    handle = await open(new URL(file[0], import.meta.url));
+    const { size } = await handle.stat();
+    response.writeHead(200, { "Content-Type": file[1], "Content-Length": size, "Cache-Control": "no-store" });
+    if (request.method === "HEAD") response.end();
+    else await pipeline(handle.createReadStream(), response);
+  } catch (error) {
+    if (response.destroyed) return;
+    if (response.headersSent) response.destroy();
+    else if (error.code === "ENOENT") response.writeHead(404).end("Not found");
+    else response.writeHead(500).end("Could not load file");
+  } finally {
+    await handle?.close().catch(() => {});
   }
 }).on("error", error => {
   console.error(error.code === "EADDRINUSE" ? "Port already in use. Set PORT to a free port and retry." : error.message);
   process.exitCode = 1;
-}).listen(port, host, () => console.log("Listening on " + host + ":" + port));
-
+}).listen(port, host, () => console.log("Frontend listening on http://" + host + ":" + port + " → " + backendUrl.origin));

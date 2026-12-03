@@ -1,5 +1,11 @@
 {
-  "name": "padang-menu-demo",
+  "name": "rm-teraso-lamo-kasir",
   "private": true,
-  "type": "module"
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "onnxruntime-web": "1.31.1"
+  }
 }

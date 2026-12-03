@@ -1,0 +1,7 @@
+{
+  "name": "rm-teraso-lamo",
+  "private": true,
+  "scripts": {
+    "start": "node frontend/start.mjs"
+  }
+}
