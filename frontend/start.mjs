@@ -96,7 +96,8 @@ async function main() {
   const venvPython = join(root, ".venv", windows ? "Scripts" : "bin", windows ? "python.exe" : "python");
   const python = process.env.PYTHON || (existsSync(venvPython) ? venvPython : systemPython);
   const dbPath = process.env.PADANG_DB_PATH;
-  const flaskEnv = dbPath ? { ...process.env, PADANG_DB_PATH: resolve(root, dbPath) } : process.env;
+  const flaskEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toUpperCase() !== "GEMINI_API_KEY"));
+  if (dbPath) flaskEnv.PADANG_DB_PATH = resolve(root, dbPath);
 
   await ensureRunning({
     name: "Flask API",

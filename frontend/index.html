@@ -5,6 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#15392e">
   <title>RM Teraso Lamo | Kasir</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" href="/icons/icon-192.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png">
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.js"></script>
 </head>
@@ -54,7 +57,7 @@
             <section class="card scanner" id="scanner" aria-labelledby="scanner-title">
               <header class="card-head">
                 <span class="tile-icon"><svg class="icon"><use href="#i-scan"/></svg></span>
-                <div><h2 id="scanner-title">Pindai hidangan</h2><p>Posisikan seluruh piring di dalam bingkai.</p></div>
+                <div><h2 id="scanner-title">Pindai hidangan</h2><p>Arahkan kamera agar seluruh piring terlihat.</p></div>
                 <span class="mode" id="scan-mode" hidden></span>
               </header>
               <div class="scan-stage">
@@ -75,17 +78,20 @@
                   </form>
                 </section>
                 <div class="scan-controls">
+                  <p class="scan-privacy" id="gemini-note" hidden>Foto pemindaian dikirim ke Google Gemini.</p>
                   <div class="scan-buttons">
-                    <button class="button primary" id="camera" type="button"><svg class="icon"><use href="#i-camera"/></svg><span>Buka kamera</span></button>
-                    <button class="button primary" id="capture" type="button" hidden disabled><svg class="icon"><use href="#i-camera"/></svg>Ambil foto</button>
-                    <button class="button secondary" id="upload-button" type="button"><svg class="icon"><use href="#i-upload"/></svg>Unggah foto</button>
+                    <button class="button primary" id="capture" type="button" hidden disabled><svg class="icon"><use href="#i-scan"/></svg>Pindai dari kamera</button>
+                    <button class="button primary" id="scan-again" type="button" hidden disabled><svg class="icon"><use href="#i-camera"/></svg>Pindai lagi</button>
+                    <button class="button primary" id="camera" type="button" disabled><svg class="icon"><use href="#i-camera"/></svg><span>Buka kamera</span></button>
+                    <button class="button secondary" id="upload-button" type="button" disabled><svg class="icon"><use href="#i-upload"/></svg>Unggah foto</button>
                     <input id="upload" type="file" accept="image/jpeg,image/png,image/webp" hidden>
                   </div>
-                  <div class="scan-footer">
+                  <div class="scan-footer" id="scan-footer">
                     <button class="text-button" id="demo" type="button" disabled>Coba foto contoh <svg class="icon"><use href="#i-arrow"/></svg></button>
                     <span>JPG, PNG atau WebP · maks. 8 MB</span>
                   </div>
                   <p class="notice" id="scan-message" role="status" hidden></p>
+                  <a class="text-button" id="scan-menu-link" href="#menu" hidden>Buka daftar menu <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
                 </div>
               </div>
             </section>
@@ -97,6 +103,19 @@
                 <a class="text-button" href="#menu">Semua menu <svg class="icon"><use href="#i-arrow"/></svg></a>
               </header>
               <div class="dish-grid" id="quick-menu"></div>
+            </section>
+
+            <section class="card daily-queue" id="daily-queue" aria-labelledby="queue-title">
+              <header class="card-head">
+                <span class="tile-icon sand"><svg class="icon"><use href="#i-bag"/></svg></span>
+                <div><h2 id="queue-title">Antrian pesanan hari ini</h2></div>
+                <div class="queue-heading-actions">
+                  <button class="button secondary" id="clear-queue" type="button" disabled>Kosongkan antrian</button>
+                </div>
+              </header>
+              <p class="notice" id="queue-message" role="status" hidden></p>
+              <p class="notice" id="queue-empty">Belum ada pesanan dalam antrian hari ini.</p>
+              <ul class="queue-list" id="queue-list" aria-labelledby="queue-title" hidden></ul>
             </section>
 
             <section class="card catalog" id="catalog" aria-labelledby="catalog-title" hidden>
@@ -112,6 +131,10 @@
               <div><h2 id="order-title" tabindex="-1">Pesanan</h2><p>Periksa jumlah sebelum menyimpan.</p></div>
               <span class="count" id="cart-count">0 item</span>
             </header>
+            <div class="customer-field">
+              <label for="customer-name">Nama pemesan</label>
+              <input id="customer-name" type="text" placeholder="Masukkan nama pemesan" maxlength="80" autocomplete="off" required>
+            </div>
             <div class="order-body">
               <div class="empty" id="cart-empty">
                 <span class="empty-icon"><svg class="icon"><use href="#i-bag"/></svg></span>
@@ -121,7 +144,11 @@
               <ul id="cart-items" class="cart-items" aria-label="Isi pesanan"></ul>
             </div>
             <div class="order-bottom">
-              <div class="total"><span>Total</span><strong id="cart-total">Rp0</strong></div>
+              <dl class="order-totals">
+                <div><dt>Subtotal</dt><dd id="cart-subtotal">Rp0</dd></div>
+                <div><dt>Pajak (10%)</dt><dd id="cart-tax">Rp0</dd></div>
+                <div class="total"><dt>Total</dt><dd><strong id="cart-total">Rp0</strong></dd></div>
+              </dl>
               <button class="button primary" id="checkout" type="button" disabled>Lanjut ke ringkasan <svg class="icon"><use href="#i-arrow"/></svg></button>
               <p id="order-message" role="status" class="order-message"></p>
             </div>
@@ -134,11 +161,12 @@
             <div><h2 id="history-title">Transaksi tersimpan</h2></div>
             <div class="history-actions">
               <button class="button secondary" id="reload-history" type="button">Muat ulang</button>
+              <button class="button secondary history-clear" id="clear-history" type="button" disabled>Hapus riwayat</button>
               <button class="button primary" id="return-to-draft" type="button" hidden>Kembali ke draf</button>
             </div>
           </header>
           <p class="notice" id="history-message" role="status" hidden></p>
-          <div class="table-wrap" id="history-table" hidden><table><thead><tr><th scope="col">Transaksi</th><th scope="col">Waktu</th><th scope="col">Total</th></tr></thead><tbody id="transactions"></tbody></table></div>
+          <div class="table-wrap" id="history-table" hidden><table><thead><tr><th scope="col">Transaksi</th><th scope="col">Waktu</th><th scope="col">Nama pemesan</th><th scope="col">Subtotal tercatat</th><th scope="col">Total dengan pajak</th><th scope="col">Struk</th></tr></thead><tbody id="transactions"></tbody></table></div>
         </section>
       </main>
     </div>
@@ -154,8 +182,37 @@
 
   <dialog id="checkout-dialog" aria-labelledby="checkout-title">
     <header class="dialog-head"><span class="tile-icon" id="checkout-icon"><svg class="icon"><use href="#i-receipt"/></svg></span><div><h2 id="checkout-title">Ringkasan pesanan</h2><p id="checkout-description">Periksa daftar hidangan dan total.</p></div><button class="icon-button subtle" id="close-checkout" type="button" aria-label="Tutup"><svg class="icon"><use href="#i-close"/></svg></button></header>
-    <ul class="receipt-items" id="receipt-items"></ul>
-    <div class="total"><span>Total</span><strong id="receipt-total"></strong></div>
+    <div id="checkout-summary">
+      <p class="summary-customer" id="summary-customer"></p>
+      <ul class="receipt-items" id="receipt-items"></ul>
+      <dl class="receipt-totals">
+        <div><dt>Subtotal</dt><dd id="summary-subtotal">—</dd></div>
+        <div><dt>Pajak (10%)</dt><dd id="summary-tax">—</dd></div>
+        <div class="total"><dt>Total</dt><dd><strong id="summary-total">—</strong></dd></div>
+      </dl>
+    </div>
+    <article class="receipt" id="receipt" aria-labelledby="receipt-heading" hidden>
+      <header class="receipt-heading">
+        <h3 id="receipt-heading">RM Teraso Lamo</h3>
+        <p>Struk pesanan</p>
+      </header>
+      <dl class="receipt-meta">
+        <div><dt>No. transaksi</dt><dd id="receipt-transaction"></dd></div>
+        <div><dt>No. antrian</dt><dd id="receipt-queue-number"></dd></div>
+        <div><dt>Nama pemesan</dt><dd id="receipt-customer"></dd></div>
+        <div><dt>Waktu</dt><dd id="receipt-time"></dd></div>
+      </dl>
+      <table class="receipt-lines">
+        <thead><tr><th scope="col">Menu</th><th scope="col">Porsi</th><th scope="col">Harga satuan</th><th scope="col">Jumlah</th></tr></thead>
+        <tbody id="receipt-lines"></tbody>
+      </table>
+      <dl class="receipt-totals">
+        <div><dt>Subtotal</dt><dd id="receipt-subtotal"></dd></div>
+        <div><dt>Pajak (10%)</dt><dd id="receipt-tax"></dd></div>
+        <div class="total"><dt>Total</dt><dd><strong id="receipt-total"></strong></dd></div>
+      </dl>
+      <p class="receipt-footer">Terima kasih atas kunjungan Anda.</p>
+    </article>
     <p class="notice" id="checkout-message" role="status" hidden></p>
     <div class="dialog-actions">
       <button class="button secondary" id="edit-order" type="button">Kembali</button>
@@ -163,6 +220,7 @@
       <button class="button secondary" id="confirm-not-saved" type="button" hidden>Belum tersimpan</button>
       <button class="button secondary" id="confirm-saved" type="button" hidden>Sudah tersimpan</button>
       <button class="button primary" id="verify-in-history" type="button" hidden>Periksa riwayat</button>
+      <button class="button secondary" id="print-receipt" type="button" hidden>Cetak struk</button>
       <button class="button primary" id="new-order" type="button" hidden>Pesanan baru</button>
     </div>
   </dialog>

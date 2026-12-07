@@ -1,5 +1,6 @@
 import { loadMenu, requestJson, sendOrder } from "./menu.js";
 import { recognize, recognitionStatus, sampleDetections } from "./recognition.js";
+import { initDailyQueue } from "./daily-queue.js";
 
 const byId = id => document.getElementById(id);
 const money = new Intl.NumberFormat("id-ID", {
@@ -11,6 +12,8 @@ const samplePath = "/sample-padang.jpg";
 const preview = byId("preview");
 const camera = byId("camera");
 const dialog = byId("checkout-dialog");
+const customerName = byId("customer-name");
+const orderDate = new Intl.DateTimeFormat("id-ID", { dateStyle: "medium", timeStyle: "short" });
 const quickNames = ["Rendang Daging Sapi", "Ayam Bakar (Potong 8)", "Ikan Nila Goreng", "Telur Barendo"];
 const pages = {
   kasir: ["Kasir", "Pesanan baru", "Pindai hidangan pelanggan atau pilih langsung dari daftar menu."],
@@ -19,12 +22,13 @@ const pages = {
 };
 let menu;
 let menuError = "";
-let aiAvailable = false;
+let recognitionMode;
 let view;
 let stream;
 let cameraVersion = 0;
 let cameraLoading = false;
 let scanVersion = 0;
+let scanController;
 let scanning = false;
 let photoUrl;
 let historyVersion = 0;
@@ -58,9 +62,23 @@ function notice(id, text = "", error = false) {
   node.dataset.tone = error ? "error" : "info";
 }
 
+function scanNotice(text = "", error = false, offerMenu = false) {
+  notice("scan-message", text, error);
+  byId("scan-menu-link").hidden = !offerMenu;
+}
+
+function cancelScan() {
+  scanVersion++;
+  scanController?.abort();
+  scanController = undefined;
+  scanning = false;
+  scanNotice();
+  updateScanButtons();
+}
+
 function persistCart() {
   try {
-    sessionStorage.setItem(sessionKey, JSON.stringify({ lines: [...cart], verifySave }));
+    sessionStorage.setItem(sessionKey, JSON.stringify({ lines: [...cart], verifySave, customerName: customerName.value }));
   } catch {
     // The current page can still take orders when browser storage is disabled.
   }
@@ -70,6 +88,7 @@ function restoreCart() {
   try {
     const draft = JSON.parse(sessionStorage.getItem(sessionKey));
     for (const [id, line] of draft?.lines ?? []) cart.set(id, line);
+    if (typeof draft?.customerName === "string") customerName.value = draft.customerName;
     verifySave = Boolean(draft?.verifySave || draft?.pending);
   } catch {
     cart.clear();
@@ -104,11 +123,15 @@ async function connect() {
   await checkRecognition();
 }
 
-async function checkRecognition() {
-  aiAvailable = await recognitionStatus();
-  byId("scan-mode").textContent = aiAvailable ? "AI di browser" : "Mode manual";
-  byId("scan-mode").dataset.state = aiAvailable ? "ready" : "manual";
+async function checkRecognition(options) {
+  recognitionMode = await recognitionStatus(options);
+  const labels = { gemini: "Gemini", server: "AI di server", browser: "AI di browser" };
+  byId("scan-mode").textContent = labels[recognitionMode] || "Mode manual";
+  byId("scan-mode").dataset.state = recognitionMode ? "ready" : "manual";
   byId("scan-mode").hidden = false;
+  byId("gemini-note").hidden = recognitionMode !== "gemini";
+  updateScanButtons();
+  return recognitionMode;
 }
 
 function navigate() {
@@ -118,10 +141,7 @@ function navigate() {
   const previous = view;
   if (previous === "kasir") {
     stopCamera();
-    scanVersion++;
-    if (scanning) notice("scan-message");
-    scanning = false;
-    updateScanButtons();
+    cancelScan();
   }
   view = target;
   const [crumb, title, description] = pages[view];
@@ -129,7 +149,7 @@ function navigate() {
   byId("page-title").textContent = title;
   byId("page-description").textContent = description;
   byId("order-workspace").hidden = view === "riwayat";
-  byId("scanner").hidden = byId("quick-add").hidden = view !== "kasir";
+  byId("scanner").hidden = byId("quick-add").hidden = byId("daily-queue").hidden = view !== "kasir";
   byId("review").hidden = view !== "kasir" || !byId("detections").childElementCount;
   byId("catalog").hidden = view !== "menu";
   byId("history").hidden = view !== "riwayat";
@@ -138,6 +158,7 @@ function navigate() {
     else link.removeAttribute("aria-current");
   });
   if (view === "riwayat") void loadHistory();
+  if (view === "kasir") dailyQueue.render();
   if (previous) {
     window.scrollTo(0, 0);
     byId("page-title").focus({ preventScroll: true });
@@ -145,11 +166,15 @@ function navigate() {
 }
 
 function updateScanButtons() {
-  camera.disabled = scanning || cameraLoading;
-  byId("upload-button").disabled = scanning;
-  byId("capture").hidden = !stream;
+  const checkingMode = recognitionMode === undefined;
+  camera.disabled = checkingMode || cameraLoading || (scanning && !stream);
+  byId("capture").hidden = !stream || preview.hidden;
   byId("capture").disabled = scanning || !preview.videoWidth;
-  byId("demo").disabled = scanning || !menu;
+  byId("scan-again").hidden = !stream || !preview.hidden;
+  byId("scan-again").disabled = scanning;
+  byId("upload-button").hidden = byId("scan-footer").hidden = Boolean(stream);
+  byId("upload-button").disabled = checkingMode || scanning || cameraLoading;
+  byId("demo").disabled = scanning || cameraLoading || !menu;
   camera.querySelector("span").textContent = stream ? "Tutup kamera" : "Buka kamera";
   camera.classList.toggle("primary", !stream);
   camera.classList.toggle("secondary", !!stream);
@@ -165,7 +190,19 @@ function showPhoto(image) {
   photoUrl = image ? URL.createObjectURL(image) : undefined;
   photo.src = photoUrl || samplePath;
   photo.alt = image ? "Foto hidangan pelanggan" : "Contoh sepiring nasi Padang dengan rendang";
-  if (!stream) labelPreview(image ? "Foto pesanan" : "Foto contoh");
+  preview.hidden = true;
+  photo.hidden = false;
+  labelPreview(image ? "Foto pesanan" : "Foto contoh");
+}
+
+function showLivePreview() {
+  closeReview();
+  byId("scan-photo").hidden = true;
+  preview.hidden = false;
+  labelPreview("Kamera aktif");
+  scanNotice();
+  updateScanButtons();
+  byId("capture").focus();
 }
 
 function stopCamera() {
@@ -183,21 +220,21 @@ function stopCamera() {
 
 camera.addEventListener("click", async () => {
   if (stream) {
+    if (scanning) cancelScan();
     stopCamera();
-    notice("scan-message");
     return;
   }
   if (!navigator.mediaDevices?.getUserMedia) {
-    notice("scan-message", "Kamera memerlukan HTTPS atau localhost. Anda tetap bisa mengunggah foto.", true);
+    scanNotice("Kamera memerlukan HTTPS atau localhost. Anda tetap bisa mengunggah foto.", true);
     return;
   }
   const version = ++cameraVersion;
   cameraLoading = true;
   updateScanButtons();
-  notice("scan-message", "Menunggu izin kamera…");
+  scanNotice("Menunggu izin kamera…");
   try {
     const candidate = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: "environment" } }, audio: false,
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 } }, audio: false,
     });
     if (version !== cameraVersion) {
       candidate.getTracks().forEach(track => track.stop());
@@ -207,17 +244,12 @@ camera.addEventListener("click", async () => {
     preview.srcObject = stream;
     await preview.play();
     if (version !== cameraVersion) return;
-    closeReview();
-    byId("scan-photo").hidden = true;
-    preview.hidden = false;
-    labelPreview("Kamera aktif");
     cameraLoading = false;
-    updateScanButtons();
-    notice("scan-message");
+    showLivePreview();
   } catch {
     if (version !== cameraVersion) return;
     stopCamera();
-    notice("scan-message", "Kamera tidak tersedia. Periksa izin kamera atau unggah foto.", true);
+    scanNotice("Kamera tidak tersedia. Periksa izin kamera atau unggah foto.", true);
   }
 });
 preview.addEventListener("loadeddata", updateScanButtons);
@@ -227,37 +259,52 @@ function closeReview() {
   byId("detections").replaceChildren();
 }
 
-async function scan(image) {
+async function scan(image, fromCamera = false) {
   if (scanning || view !== "kasir") return;
   const version = ++scanVersion;
+  const controller = new AbortController();
+  const cloudScan = Boolean(image && recognitionMode === "gemini");
+  scanController = controller;
   scanning = true;
-  stopCamera();
+  if (!fromCamera) stopCamera();
   closeReview();
   showPhoto(image);
-  notice("scan-message", image ? "Memeriksa foto…" : "");
+  updateScanButtons();
+  const progress = fromCamera ? "Memindai bingkai kamera…" : "Memeriksa foto…";
+  scanNotice(image ? progress : "", false, cloudScan);
   try {
     if (!menu) {
-      notice("scan-message", "Daftar menu belum tersedia. Periksa koneksi dan coba lagi.", true);
+      scanNotice("Daftar menu belum tersedia. Periksa koneksi dan coba lagi.", true);
       return;
     }
-    if (image && !aiAvailable) await checkRecognition();
+    let mode = recognitionMode;
+    if (image && !mode) mode = await checkRecognition({ checkGemini: false });
     if (version !== scanVersion) return;
-    if (image && !aiAvailable) {
-      notice("scan-message", "Model AI di browser belum tersedia. Gunakan foto contoh atau tambahkan hidangan lewat daftar menu.", true);
+    if (image && !mode) {
+      scanNotice("Model AI belum tersedia. Gunakan foto contoh atau tambahkan hidangan lewat daftar menu.", true);
       return;
     }
-    const detections = image ? await recognize(image, menu) : sampleDetections(menu);
+    const detections = image ? await recognize(image, menu, mode, controller.signal) : sampleDetections(menu);
     if (version !== scanVersion) return;
     if (!detections.length) {
-      notice("scan-message", "Belum ada hidangan yang dikenali. Coba foto lain atau buka daftar menu.");
+      const message = fromCamera
+        ? "Belum ada hidangan yang dikenali. Dekatkan kamera ke piring, pastikan makanan terlihat jelas, lalu pindai lagi."
+        : "Belum ada hidangan yang dikenali. Coba foto lain atau buka daftar menu.";
+      scanNotice(message, false, fromCamera || cloudScan);
       return;
     }
-    notice("scan-message");
+    scanNotice();
     renderReview(detections, !image);
   } catch (error) {
-    if (version === scanVersion) notice("scan-message", error.message, true);
+    if (version === scanVersion) {
+      const message = cloudScan && error.status === 504
+        ? "Gemini terlalu lama merespons. Periksa koneksi internet dan coba pindai lagi."
+        : error.message;
+      scanNotice(message, true, cloudScan);
+    }
   } finally {
     if (version === scanVersion) {
+      scanController = undefined;
       scanning = false;
       updateScanButtons();
     }
@@ -270,29 +317,31 @@ byId("upload").onchange = event => {
   event.target.value = "";
   if (!file) return;
   if (!/\.(jpe?g|png|webp)$/i.test(file.name) || !file.size || file.size > 8 * 1024 * 1024) {
-    notice("scan-message", "Pilih foto JPG, PNG, atau WebP hingga 8 MB.", true);
+    scanNotice("Pilih foto JPG, PNG, atau WebP hingga 8 MB.", true);
     return;
   }
   void scan(file);
 };
 byId("capture").onclick = () => {
-  if (!preview.videoWidth || scanning) return;
+  if (!stream || preview.hidden || !preview.videoWidth || scanning) return;
   const version = cameraVersion;
+  const scanAtCapture = scanVersion;
   const scale = Math.min(1, 1280 / Math.max(preview.videoWidth, preview.videoHeight));
   const canvas = document.createElement("canvas");
   canvas.width = Math.round(preview.videoWidth * scale);
   canvas.height = Math.round(preview.videoHeight * scale);
   canvas.getContext("2d").drawImage(preview, 0, 0, canvas.width, canvas.height);
   canvas.toBlob(blob => {
-    if (version !== cameraVersion) return;
-    if (blob) void scan(blob);
-    else notice("scan-message", "Foto gagal diambil. Coba lagi atau unggah foto.", true);
+    if (version !== cameraVersion || scanAtCapture !== scanVersion) return;
+    if (blob) void scan(blob, true);
+    else scanNotice("Bingkai kamera gagal diambil. Coba pindai lagi.", true);
   }, "image/jpeg", 0.88);
 };
+byId("scan-again").onclick = showLivePreview;
 byId("demo").onclick = () => void scan(null);
 byId("dismiss-review").onclick = () => {
   closeReview();
-  camera.focus();
+  (stream ? byId("scan-again") : camera).focus();
 };
 
 function renderReview(detections, example) {
@@ -355,7 +404,7 @@ byId("review-form").onsubmit = event => {
   closeReview();
   renderCart();
   byId("order-message").textContent = added ? added + " porsi ditambahkan." : "Jumlah maksimum per hidangan adalah 99 porsi.";
-  byId("order-title").focus();
+  byId(stream ? "scan-again" : "order-title").focus();
 };
 
 function emptyMenu(container, text) {
@@ -418,15 +467,31 @@ function addDish(dish) {
   return true;
 }
 
+function orderTotals(subtotal) {
+  const tax = Math.round(subtotal / 10);
+  return { subtotal, tax, total: subtotal + tax };
+}
+
+function showTotals(prefix, totals = {}) {
+  for (const part of ["subtotal", "tax", "total"]) {
+    byId(prefix + "-" + part).textContent = totals[part] == null ? "—" : money(totals[part]);
+  }
+}
+
+customerName.addEventListener("input", () => {
+  customerName.setCustomValidity("");
+  persistCart();
+});
+
 function renderCart(focusId, focusDirection) {
   const list = byId("cart-items");
   list.replaceChildren();
   let count = 0;
-  let total = 0;
+  let subtotal = 0;
   let replacement;
   for (const [id, { dish, quantity }] of cart) {
     count += quantity;
-    total += quantity * dish.price;
+    subtotal += quantity * dish.price;
     const row = element("li");
     const label = element("span", "line-description");
     label.append(element("strong", "", dish.name), element("small", "", money(dish.price) + " / porsi"));
@@ -452,10 +517,12 @@ function renderCart(focusId, focusDirection) {
     list.append(row);
   }
   const itemCount = count + " item";
-  const totalLabel = money(total);
+  const totals = orderTotals(subtotal);
+  customerName.readOnly = verifySave;
   byId("cart-empty").hidden = count > 0;
   byId("cart-count").textContent = byId("jump-count").textContent = itemCount;
-  byId("cart-total").textContent = byId("jump-total").textContent = totalLabel;
+  showTotals("cart", totals);
+  byId("jump-total").textContent = money(totals.total);
   byId("mobile-order-bar").hidden = count === 0;
   byId("cart-jump").setAttribute("aria-label", "Lihat pesanan, " + itemCount);
   byId("checkout").disabled = count === 0;
@@ -486,29 +553,72 @@ function showQuote(result) {
     row.append(label, element("strong", "line-total", money(item.subtotal)));
     list.append(row);
   }
-  byId("receipt-total").textContent = money(result.total);
+  showTotals("summary", orderTotals(result.total));
+}
+
+function showReceipt(order) {
+  byId("checkout-summary").hidden = true;
+  byId("checkout-description").hidden = true;
+  byId("checkout-title").textContent = "Struk pesanan";
+  byId("checkout-icon").replaceChildren(icon("receipt"));
+  byId("receipt-customer").textContent = order.customerName;
+  byId("receipt-time").textContent = orderDate.format(new Date(order.date));
+  byId("receipt-queue-number").textContent = order.queueNumber == null ? "—" : String(order.queueNumber).padStart(3, "0");
+  byId("receipt-transaction").textContent = "#" + order.transactionId;
+  byId("receipt-lines").replaceChildren(...order.items.map(item => {
+    const row = element("tr");
+    row.append(
+      element("td", "", item.name),
+      element("td", "", item.quantity),
+      element("td", "", money(item.price)),
+      element("td", "", money(item.subtotal)),
+    );
+    return row;
+  }));
+  showTotals("receipt", order);
+  byId("receipt").hidden = false;
+}
+
+function openSavedReceipt(order) {
+  if (dialog.open) return;
+  checkoutSaved = false;
+  showReceipt(order);
+  notice("checkout-message");
+  updateCheckoutButtons();
+  dialog.showModal();
+  byId("print-receipt").focus();
 }
 
 function updateCheckoutButtons() {
-  const showVerification = verifySave && !saving;
+  const showingReceipt = !byId("receipt").hidden;
+  const showVerification = verifySave && !saving && !showingReceipt;
   byId("save-order").disabled = saving || !quote;
   byId("save-order").textContent = saving ? "Menyimpan…" : "Simpan pesanan";
-  byId("save-order").hidden = byId("edit-order").hidden = showVerification || checkoutSaved;
+  byId("save-order").hidden = byId("edit-order").hidden = showVerification || showingReceipt;
   byId("edit-order").disabled = byId("close-checkout").disabled = saving;
   byId("verify-in-history").hidden = byId("confirm-saved").hidden = byId("confirm-not-saved").hidden = !showVerification;
   byId("new-order").hidden = !checkoutSaved;
+  byId("print-receipt").hidden = !showingReceipt;
 }
 
 async function openCheckout() {
   if (!cart.size || dialog.open) return;
+  if (!verifySave) {
+    customerName.setCustomValidity(customerName.value.trim() ? "" : "Masukkan nama pemesan.");
+    if (!customerName.reportValidity()) return;
+  }
   const version = ++checkoutVersion;
   quote = undefined;
   checkoutSaved = false;
+  byId("checkout-summary").hidden = false;
+  byId("receipt").hidden = true;
+  byId("checkout-description").hidden = false;
   byId("checkout-title").textContent = "Ringkasan pesanan";
   byId("checkout-description").textContent = "Periksa daftar hidangan dan total.";
   byId("checkout-icon").replaceChildren(icon("receipt"));
+  byId("summary-customer").textContent = customerName.value.trim() || "—";
   byId("receipt-items").replaceChildren();
-  byId("receipt-total").textContent = "—";
+  showTotals("summary");
   notice("checkout-message");
   updateCheckoutButtons();
   dialog.showModal();
@@ -563,24 +673,25 @@ function resetOrder() {
   verifySave = false;
   quote = undefined;
   cart.clear();
+  customerName.value = "";
+  customerName.setCustomValidity("");
   renderCart();
-  scanVersion++;
-  scanning = false;
+  cancelScan();
   stopCamera();
   closeReview();
   showPhoto(null);
-  notice("scan-message");
 }
 
 function startNewOrder() {
   dialog.close();
   if (view !== "kasir") location.hash = "kasir";
-  else camera.focus();
+  else customerName.focus();
 }
 
 byId("checkout").onclick = () => void openCheckout();
 byId("close-checkout").onclick = byId("edit-order").onclick = () => dialog.close();
 byId("new-order").onclick = startNewOrder;
+byId("print-receipt").onclick = () => window.print();
 byId("verify-in-history").onclick = () => {
   dialog.close();
   location.hash = "riwayat";
@@ -606,6 +717,7 @@ dialog.addEventListener("cancel", event => {
 
 byId("save-order").onclick = async () => {
   if (saving || verifySave || !quote || !dialog.open) return;
+  const name = customerName.value.trim();
   verifySave = true;
   saving = true;
   persistCart();
@@ -616,13 +728,22 @@ byId("save-order").onclick = async () => {
     if (!Number.isInteger(result.transaction_id) || !Array.isArray(result.items) || !Number.isFinite(result.total)) {
       throw new Error("Server belum mengirim struk pesanan.");
     }
+    const order = {
+      transactionId: result.transaction_id,
+      customerName: name,
+      date: new Date().toISOString(),
+      items: result.items,
+      ...orderTotals(result.total),
+    };
+    const priceChanged = quote.total !== result.total;
+    const receipt = await dailyQueue.record(order).catch(() => order);
     checkoutSaved = true;
     resetOrder();
-    showQuote(result);
+    showReceipt(receipt);
     byId("checkout-title").textContent = "Pesanan tersimpan";
-    byId("checkout-description").textContent = "Transaksi #" + result.transaction_id;
     byId("checkout-icon").replaceChildren(icon("check"));
-    notice("checkout-message");
+    if (receipt.queueNumber == null) notice("checkout-message", "Pesanan tersimpan. Nomor antrian belum tersedia.", true);
+    else notice("checkout-message", priceChanged ? "Harga diperbarui saat penyimpanan. Struk menampilkan total terbaru." : "");
   } catch (error) {
     if (error.status === 400) {
       verifySave = false;
@@ -641,48 +762,87 @@ byId("save-order").onclick = async () => {
   }
 };
 
-const historyDate = new Intl.DateTimeFormat("id-ID", { dateStyle: "medium", timeStyle: "short" });
-async function loadHistory() {
+const historyClear = byId("clear-history");
+
+async function loadHistory({ clear = false } = {}) {
   const version = ++historyVersion;
   byId("reload-history").disabled = true;
+  historyClear.disabled = true;
   byId("history-table").hidden = true;
-  notice("history-message", "Memuat transaksi…");
+  notice("history-message", clear ? "Menghapus riwayat di browser ini…" : "Memuat transaksi…");
   try {
     const transactions = await requestJson("/api/transactions");
     if (version !== historyVersion) return;
-    if (!transactions.length) {
-      notice("history-message", "Belum ada transaksi tersimpan.");
-      return;
+    let persisted = true;
+    if (clear) {
+      const latestId = transactions.reduce((latest, { id }) => Math.max(latest, id), 0);
+      persisted = await dailyQueue.clearHistory(latestId);
+      if (version !== historyVersion) return;
     }
+    const { cutoff, receipts } = dailyQueue.history();
+    const visible = verifySave ? transactions : transactions.filter(({ id }) => id > cutoff);
     const rows = byId("transactions");
     rows.replaceChildren();
-    for (const transaction of transactions) {
+    for (const transaction of visible) {
       const row = element("tr");
       const timestamp = new Date(transaction.created_at.replace(" ", "T") + "Z");
+      const receipt = receipts.get(transaction.id);
+      const actions = element("td");
+      if (receipt) {
+        const button = element("button", "text-button", "Lihat struk");
+        button.type = "button";
+        button.setAttribute("aria-label", "Lihat struk transaksi " + transaction.id);
+        button.onclick = () => openSavedReceipt(receipt);
+        actions.append(button);
+      } else actions.textContent = "—";
       row.append(
         element("td", "", "#" + transaction.id),
-        element("td", "", Number.isNaN(+timestamp) ? "—" : historyDate.format(timestamp)),
+        element("td", "", Number.isNaN(+timestamp) ? "—" : orderDate.format(timestamp)),
+        element("td", "", receipt?.customerName || "—"),
         element("td", "", money(transaction.total_price)),
+        element("td", "", receipt ? money(receipt.total) : "—"),
+        actions,
       );
       rows.append(row);
     }
-    byId("history-table").hidden = false;
-    notice("history-message");
+    byId("history-table").hidden = !visible.length;
+    historyClear.disabled = verifySave || (!visible.length && !receipts.size);
+    if (clear) {
+      const message = persisted
+        ? "Riwayat di browser ini dihapus. Nomor antrian dimulai lagi dari 001."
+        : "Nomor antrian dimulai lagi dari 001. Reset hanya berlaku selama halaman ini terbuka.";
+      notice("history-message", message, !persisted);
+    } else if (verifySave && cutoff) {
+      notice("history-message", "Riwayat dari server ditampilkan untuk mengecek penyimpanan draf.");
+    } else {
+      notice("history-message", visible.length ? "" : "Belum ada transaksi di riwayat ini.");
+    }
   } catch (error) {
     if (version === historyVersion) notice("history-message", error.message, true);
   } finally {
-    if (version === historyVersion) byId("reload-history").disabled = false;
+    if (version === historyVersion) {
+      byId("reload-history").disabled = false;
+      if (clear && view === "riwayat") byId("reload-history").focus();
+    }
   }
 }
 
 byId("reload-history").onclick = () => void loadHistory();
+historyClear.onclick = () => {
+  if (window.confirm("Hapus riwayat dan struk di browser ini, kosongkan antrian, lalu mulai lagi dari nomor 001?")) {
+    void loadHistory({ clear: true });
+  }
+};
 window.addEventListener("hashchange", navigate);
 window.addEventListener("pagehide", () => {
   stopCamera();
-  scanVersion++;
-  if (scanning) notice("scan-message");
-  scanning = false;
-  updateScanButtons();
+  cancelScan();
+});
+const dailyQueue = initDailyQueue({
+  onReceipt: openSavedReceipt,
+  onHistoryCleared: () => {
+    if (view === "riwayat") void loadHistory();
+  },
 });
 restoreCart();
 navigate();

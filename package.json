@@ -2,6 +2,7 @@
   "name": "rm-teraso-lamo",
   "private": true,
   "scripts": {
-    "start": "node frontend/start.mjs"
+    "start": "node frontend/start.mjs",
+    "gemini:check": "node frontend/check-gemini.mjs"
   }
 }

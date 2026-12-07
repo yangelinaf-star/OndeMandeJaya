@@ -1,6 +1,8 @@
 import sqlite3
+from os import environ
+from pathlib import Path
 
-DATABASE_NAME = "padang.db"
+DATABASE_NAME = environ.get("PADANG_DB_PATH") or Path(__file__).resolve().with_name("padang.db")
 
 
 def get_connection():
@@ -57,8 +59,11 @@ def initialize_database():
         )
     """)
 
-    # Nonaktifkan menu lama agar tidak muncul sebagai pilihan
-    cursor.execute("UPDATE menu SET is_active = 0")
+    # Isi menu awal hanya untuk database yang belum punya menu.
+    if cursor.execute("SELECT 1 FROM menu LIMIT 1").fetchone():
+        connection.commit()
+        connection.close()
+        return
 
     # Daftar menu dan harga paket
     sample_menu = [
@@ -90,14 +95,10 @@ def initialize_database():
         ("Udang (Isi 3)", 20000)
     ]
 
-    # Tambahkan menu baru atau perbarui harga menu lama
+    # Tambahkan menu awal.
     cursor.executemany("""
-        INSERT INTO menu (name, price, is_active)
+        INSERT OR IGNORE INTO menu (name, price, is_active)
         VALUES (?, ?, 1)
-        ON CONFLICT(name)
-        DO UPDATE SET
-            price = excluded.price,
-            is_active = 1
     """, sample_menu)
 
     connection.commit()
