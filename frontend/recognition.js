@@ -4,6 +4,8 @@ const modelUrl = new URL("./models/best.onnx", import.meta.url).href;
 const manifestUrl = new URL("./models/manifest.json", import.meta.url).href;
 const runtimeDirectory = new URL("./runtime/", import.meta.url).href;
 const runtimeUrl = runtimeDirectory + "ort.wasm.min.mjs";
+const localScanPath = "/api/detect";
+const legacyScanPath = "/api/recognize";
 const geminiScanPath = "/api/gemini-scan";
 const confidenceThreshold = 0.25;
 const overlapThreshold = 0.7;
@@ -25,14 +27,38 @@ const menuMatches = {
 };
 let scanner;
 
-async function apiRecognizes(path) {
-  const status = await requestJson(path, { timeout: 3000 }).catch(() => null);
-  return status?.available === true;
+async function scanRequest(path, { timeout, ...options }, signal) {
+  if (!signal) return requestJson(path, { timeout, ...options });
+  signal.throwIfAborted();
+
+  const request = new AbortController();
+  const abort = () => request.abort();
+  const timer = setTimeout(abort, timeout);
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    const result = await requestJson(path, { ...options, signal: request.signal });
+    signal.throwIfAborted();
+    return result;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", abort);
+  }
+}
+
+async function apiRecognizes(path, field = "available", signal) {
+  const status = await scanRequest(path, { timeout: 3000 }, signal).catch(() => null);
+  signal?.throwIfAborted();
+  return status?.[field] === true;
+}
+
+export function geminiAvailable(signal) {
+  return apiRecognizes(geminiScanPath, "available", signal);
 }
 
 export async function recognitionStatus({ checkGemini = true } = {}) {
-  if (checkGemini && await apiRecognizes(geminiScanPath)) return "gemini";
-  if (await apiRecognizes("/api/recognize")) return "server";
+  if (await apiRecognizes(`${localScanPath}/status`, "model_ready")) return "feli";
+  if (await apiRecognizes(legacyScanPath)) return "server";
+  if (checkGemini && await geminiAvailable()) return "gemini";
   return (await browserModelAvailable()) ? "browser" : null;
 }
 
@@ -165,12 +191,16 @@ function readDetections(output, labels) {
   return kept.map(({ category, confidence }) => ({ className: labels[category], confidence }));
 }
 
+function classLabel(name) {
+  return name.replaceAll("_", " ").replace(/\b\w/g, letter => letter.toUpperCase());
+}
+
 function matchMenu(detections, menu) {
   const idsByName = new Map([...menu.values()].map(dish => [dish.name, dish.id]));
   return detections.map(({ className: name, confidence }) => {
     const matches = Object.hasOwn(menuMatches, name) ? menuMatches[name] : [];
     return {
-      label: name.replaceAll("_", " ").replace(/\b\w/g, letter => letter.toUpperCase()),
+      label: classLabel(name),
       confidence,
       dishIds: matches.filter(dish => idsByName.has(dish)).map(dish => idsByName.get(dish)),
       requiresChoice: matches.length > 1,
@@ -178,29 +208,108 @@ function matchMenu(detections, menu) {
   });
 }
 
-export async function recognize(image, menu, mode, signal) {
-  if (mode === "gemini") {
-    const photo = await prepareGeminiPhoto(image);
-    signal?.throwIfAborted();
-    const timeout = AbortSignal.timeout(45000);
-    const { detections } = await requestJson(geminiScanPath, {
-      method: "POST", body: photo, headers: { "Content-Type": "application/octet-stream" },
-      signal: signal && AbortSignal.any ? AbortSignal.any([signal, timeout]) : timeout,
-    });
-    return detections;
-  }
-  if (mode === "server") {
-    try {
-      const { detections } = await requestJson("/api/recognize", {
-        method: "POST", body: image, timeout: 60000,
-      });
-      return matchMenu(detections, menu);
-    } catch (error) {
-      if (![404, 405, 502, 503, 504].includes(error.status) || !(await browserModelAvailable())) throw error;
+function matchLocalMenu(foods, menu) {
+  if (!Array.isArray(foods)) return [];
+  const idsByName = new Map([...menu.values()].map(dish => [dish.name, dish.id]));
+  const detections = [];
+  for (const food of foods) {
+    if (!food || typeof food !== "object") continue;
+    const menuName = typeof food.menu_name === "string" ? food.menu_name.trim() : "";
+    const className = typeof food.class_name === "string" ? food.class_name.trim() : "";
+    const label = menuName.replace(/ \(Termasuk Paket\)$/i, "") || classLabel(className);
+    if (!label) continue;
+
+    const included = food.included_in_package === true;
+    const candidateNames = new Set();
+    if (Array.isArray(food.candidate_menus)) {
+      for (const candidate of food.candidate_menus) {
+        const name = typeof candidate === "string" ? candidate : candidate?.name;
+        if (typeof name === "string" && name.trim()) candidateNames.add(name.trim());
+      }
     }
+    if (!candidateNames.size && menuName) candidateNames.add(menuName);
+
+    const dishIds = new Set();
+    if (!included) {
+      if (menu.has(food.menu_id)) dishIds.add(food.menu_id);
+      for (const name of candidateNames) {
+        if (idsByName.has(name)) dishIds.add(idsByName.get(name));
+      }
+    }
+    detections.push({
+      label,
+      confidence: Number.isFinite(food.confidence) ? food.confidence : undefined,
+      dishIds: [...dishIds],
+      requiresChoice: !included && (candidateNames.size > 1 || dishIds.size > 1 || food.needs_confirmation === true),
+      quantity: Number.isSafeInteger(food.quantity) && food.quantity > 0 ? food.quantity : 1,
+      included,
+    });
+  }
+  return detections;
+}
+
+async function recognizeWithLocalModel(image, menu, mode, signal) {
+  if (mode === "feli") {
+    const extensions = { "image/png": "png", "image/webp": "webp" };
+    const extension = extensions[image.type] || image.name?.match(/\.(jpe?g|png|webp)$/i)?.[1] || "jpg";
+    const body = new FormData();
+    body.append("image", image, `scan.${extension.toLowerCase()}`);
+    const result = await scanRequest(localScanPath, { method: "POST", body, timeout: 60000 }, signal);
+    return matchLocalMenu(result?.detected_foods, menu);
+  }
+  const result = await scanRequest(legacyScanPath, { method: "POST", body: image, timeout: 60000 }, signal);
+  const detections = Array.isArray(result?.detections) ? result.detections : [];
+  return matchMenu(detections, menu);
+}
+
+async function recognizeWithGemini(image, signal, beforeSend) {
+  signal?.throwIfAborted();
+  const photo = await prepareGeminiPhoto(image);
+  signal?.throwIfAborted();
+  beforeSend?.();
+  const result = await scanRequest(geminiScanPath, {
+    method: "POST", body: photo, headers: { "Content-Type": "application/octet-stream" }, timeout: 45000,
+  }, signal);
+  return Array.isArray(result?.detections) ? result.detections : [];
+}
+
+export async function recognize(image, menu, mode, signal, { onFallback } = {}) {
+  if (mode === "gemini") return { detections: await recognizeWithGemini(image, signal), provider: mode };
+  if (mode !== "feli" && mode !== "server") {
+    return { detections: await recognizeInBrowser(image, menu), provider: "browser" };
   }
 
-  return recognizeInBrowser(image, menu);
+  const matchesMenu = detections => detections.some(row => row.dishIds.some(id => menu.has(id)));
+  let localDetections = [];
+  let primaryError;
+  try {
+    localDetections = await recognizeWithLocalModel(image, menu, mode, signal);
+    if (matchesMenu(localDetections)) return { detections: localDetections, provider: mode };
+  } catch (error) {
+    signal?.throwIfAborted();
+    const { status } = error;
+    const retryable = status == null || [404, 405, 408].includes(status) || status >= 500;
+    const invalidResponse = status >= 200 && status < 300;
+    if (!retryable && !invalidResponse) throw error;
+    primaryError = error;
+  }
+
+  if (await geminiAvailable(signal)) {
+    try {
+      const detections = await recognizeWithGemini(image, signal, onFallback);
+      if (matchesMenu(detections) || !localDetections.length) return { detections, provider: "gemini" };
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!localDetections.length) throw error;
+    }
+    return { detections: localDetections, provider: mode, backupMissed: true };
+  }
+  if (localDetections.length) return { detections: localDetections, provider: mode };
+  const browserReady = await browserModelAvailable();
+  signal?.throwIfAborted();
+  if (browserReady) return { detections: await recognizeInBrowser(image, menu), provider: "browser" };
+  if (primaryError) throw primaryError;
+  return { detections: [], provider: mode };
 }
 
 async function recognizeInBrowser(image, menu) {

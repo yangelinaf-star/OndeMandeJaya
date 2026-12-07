@@ -1,5 +1,5 @@
 import { loadMenu, requestJson, sendOrder } from "./menu.js";
-import { recognize, recognitionStatus, sampleDetections } from "./recognition.js";
+import { geminiAvailable, recognize, recognitionStatus, sampleDetections } from "./recognition.js";
 import { initDailyQueue } from "./daily-queue.js";
 
 const byId = id => document.getElementById(id);
@@ -8,9 +8,12 @@ const money = new Intl.NumberFormat("id-ID", {
 }).format;
 const cart = new Map();
 const sessionKey = "onde-mande-draft";
+const scanPreferenceKey = "rm-teraso-lamo.scan-model";
 const samplePath = "/sample-padang.jpg";
 const preview = byId("preview");
 const camera = byId("camera");
+const scanMode = byId("scan-mode");
+const retryGemini = byId("retry-gemini");
 const dialog = byId("checkout-dialog");
 const customerName = byId("customer-name");
 const orderDate = new Intl.DateTimeFormat("id-ID", { dateStyle: "medium", timeStyle: "short" });
@@ -23,6 +26,9 @@ const pages = {
 let menu;
 let menuError = "";
 let recognitionMode;
+let geminiBackup = false;
+let prefersGemini = false;
+let retryPhoto;
 let view;
 let stream;
 let cameraVersion = 0;
@@ -123,16 +129,50 @@ async function connect() {
   await checkRecognition();
 }
 
-async function checkRecognition(options) {
-  recognitionMode = await recognitionStatus(options);
-  const labels = { gemini: "Gemini", server: "AI di server", browser: "AI di browser" };
-  byId("scan-mode").textContent = labels[recognitionMode] || "Mode manual";
-  byId("scan-mode").dataset.state = recognitionMode ? "ready" : "manual";
-  byId("scan-mode").hidden = false;
-  byId("gemini-note").hidden = recognitionMode !== "gemini";
+async function checkRecognition() {
+  const mode = await recognitionStatus();
+  geminiBackup = mode === "gemini" || (Boolean(mode) && await geminiAvailable());
+  recognitionMode = mode;
+  const localOption = byId("scan-mode-local");
+  const labels = { feli: "YOLO", server: "AI di server", browser: "AI di browser" };
+  localOption.textContent = labels[mode] || "YOLO";
+  localOption.disabled = !mode || mode === "gemini";
+  byId("scan-mode-gemini").disabled = !geminiBackup;
+  byId("scan-mode-manual").hidden = Boolean(mode);
+  scanMode.hidden = false;
+  updateScannerChoice();
   updateScanButtons();
-  return recognitionMode;
+  return selectedRecognitionMode();
 }
+
+function selectedRecognitionMode() {
+  return prefersGemini && geminiBackup ? "gemini" : recognitionMode;
+}
+
+function updateScannerChoice() {
+  const mode = selectedRecognitionMode();
+  scanMode.value = mode === "gemini" ? "gemini" : mode ? "local" : "manual";
+  scanMode.dataset.state = mode ? "ready" : "manual";
+  const privacy = byId("gemini-note");
+  privacy.hidden = !mode;
+  if (!geminiBackup) {
+    privacy.textContent = "Gemini belum aktif. Setel kunci API pada server untuk memilih Gemini.";
+  } else {
+    privacy.textContent = mode === "gemini"
+      ? "Foto pemindaian dikirim ke Google Gemini."
+      : "Foto dapat dikirim ke Google saat AI lokal tidak menemukan padanan menu atau Anda memilih Coba Gemini.";
+  }
+}
+
+scanMode.addEventListener("change", () => {
+  prefersGemini = scanMode.value === "gemini";
+  try {
+    localStorage.setItem(scanPreferenceKey, scanMode.value);
+  } catch {
+    // The choice still works for this page when browser storage is unavailable.
+  }
+  updateScannerChoice();
+});
 
 function navigate() {
   const next = location.hash.slice(1);
@@ -167,6 +207,7 @@ function navigate() {
 
 function updateScanButtons() {
   const checkingMode = recognitionMode === undefined;
+  scanMode.disabled = !recognitionMode || scanning;
   camera.disabled = checkingMode || cameraLoading || (scanning && !stream);
   byId("capture").hidden = !stream || preview.hidden;
   byId("capture").disabled = scanning || !preview.videoWidth;
@@ -175,9 +216,11 @@ function updateScanButtons() {
   byId("upload-button").hidden = byId("scan-footer").hidden = Boolean(stream);
   byId("upload-button").disabled = checkingMode || scanning || cameraLoading;
   byId("demo").disabled = scanning || cameraLoading || !menu;
+  retryGemini.disabled = scanning || !retryPhoto;
   camera.querySelector("span").textContent = stream ? "Tutup kamera" : "Buka kamera";
   camera.classList.toggle("primary", !stream);
   camera.classList.toggle("secondary", !!stream);
+  updateReviewButton();
 }
 
 function labelPreview(text) {
@@ -255,46 +298,65 @@ camera.addEventListener("click", async () => {
 preview.addEventListener("loadeddata", updateScanButtons);
 
 function closeReview() {
+  retryPhoto = undefined;
+  retryGemini.hidden = true;
   byId("review").hidden = true;
   byId("detections").replaceChildren();
 }
 
-async function scan(image, fromCamera = false) {
+async function scan(image, fromCamera = false, { forceGemini = false } = {}) {
   if (scanning || view !== "kasir") return;
   const version = ++scanVersion;
   const controller = new AbortController();
-  const cloudScan = Boolean(image && recognitionMode === "gemini");
+  let mode = forceGemini ? "gemini" : selectedRecognitionMode();
+  let cloudScan = Boolean(image && mode === "gemini");
   scanController = controller;
   scanning = true;
-  if (!fromCamera) stopCamera();
-  closeReview();
-  showPhoto(image);
+  if (!forceGemini) {
+    if (!fromCamera) stopCamera();
+    closeReview();
+    showPhoto(image);
+  }
   updateScanButtons();
-  const progress = fromCamera ? "Memindai bingkai kamera…" : "Memeriksa foto…";
+  const progress = cloudScan ? "Memindai dengan Gemini…" : fromCamera ? "Memindai bingkai kamera…" : "Memeriksa foto…";
   scanNotice(image ? progress : "", false, cloudScan);
   try {
     if (!menu) {
       scanNotice("Daftar menu belum tersedia. Periksa koneksi dan coba lagi.", true);
       return;
     }
-    let mode = recognitionMode;
-    if (image && !mode) mode = await checkRecognition({ checkGemini: false });
+    if (image && !mode) mode = await checkRecognition();
     if (version !== scanVersion) return;
     if (image && !mode) {
       scanNotice("Model AI belum tersedia. Gunakan foto contoh atau tambahkan hidangan lewat daftar menu.", true);
       return;
     }
-    const detections = image ? await recognize(image, menu, mode, controller.signal) : sampleDetections(menu);
+    cloudScan = Boolean(image && mode === "gemini");
+    const result = image
+      ? await recognize(image, menu, mode, controller.signal, {
+        onFallback: () => {
+          if (version !== scanVersion) return;
+          cloudScan = true;
+          scanNotice("AI lokal belum menemukan padanan menu. Memindai dengan Gemini cadangan…", false, true);
+        },
+      })
+      : { detections: sampleDetections(menu), provider: "example" };
     if (version !== scanVersion) return;
+    const { detections, provider, backupMissed } = result;
+    cloudScan = provider === "gemini";
     if (!detections.length) {
-      const message = fromCamera
+      const message = forceGemini
+        ? "Gemini belum menemukan hidangan. Hasil sebelumnya masih tersedia."
+        : fromCamera
         ? "Belum ada hidangan yang dikenali. Dekatkan kamera ke piring, pastikan makanan terlihat jelas, lalu pindai lagi."
         : "Belum ada hidangan yang dikenali. Coba foto lain atau buka daftar menu.";
       scanNotice(message, false, fromCamera || cloudScan);
       return;
     }
-    scanNotice();
-    renderReview(detections, !image);
+    scanNotice(backupMissed ? "Cadangan Gemini belum memberi padanan menu. Hasil AI lokal masih tersedia." : "");
+    retryPhoto = image && !cloudScan && geminiBackup ? image : undefined;
+    retryGemini.hidden = !retryPhoto;
+    renderReview(detections, provider);
   } catch (error) {
     if (version === scanVersion) {
       const message = cloudScan && error.status === 504
@@ -339,32 +401,42 @@ byId("capture").onclick = () => {
 };
 byId("scan-again").onclick = showLivePreview;
 byId("demo").onclick = () => void scan(null);
+retryGemini.onclick = () => {
+  if (retryPhoto) void scan(retryPhoto, Boolean(stream), { forceGemini: true });
+};
 byId("dismiss-review").onclick = () => {
+  if (scanning) cancelScan();
   closeReview();
   (stream ? byId("scan-again") : camera).focus();
 };
 
-function renderReview(detections, example) {
+function renderReview(detections, provider) {
   const list = byId("detections");
+  const example = provider === "example";
+  const labels = { feli: "Hasil YOLO. ", gemini: "Hasil Gemini. " };
   list.replaceChildren();
   byId("review-description").textContent = example
     ? "Hasil contoh. Centang hidangan yang ingin ditambahkan."
-    : "Pilih varian dan centang hidangan sesuai isi piring.";
+    : (labels[provider] || "") + "Centang hidangan yang sesuai dengan isi piring.";
 
-  detections.forEach(({ label, confidence, dishIds, requiresChoice }) => {
+  detections.forEach(({ label, confidence, dishIds, requiresChoice, quantity = 1, included }) => {
     const dishes = dishIds.map(id => menu.get(id)).filter(Boolean);
     const row = element("div", "detection-row");
     const heading = element("div", "line-description");
     heading.append(element("strong", "", label));
-    if (confidence != null) heading.append(element("small", "", "Keyakinan " + Math.round(confidence * 100) + "%"));
+    const details = [];
+    if (quantity > 1) details.push(quantity + " porsi");
+    if (confidence != null) details.push("Skor AI " + Math.round(confidence * 100) + "%");
+    if (details.length) heading.append(element("small", "", details.join(" · ")));
     row.append(heading);
     if (!dishes.length) {
-      row.append(element("span", "unpriced", "Belum ada padanan menu"));
+      row.append(element("span", "unpriced", included ? "Termasuk paket" : "Belum ada padanan menu"));
     } else {
       const select = element("select");
       select.setAttribute("aria-label", "Varian " + label);
       const check = element("input");
       check.type = "checkbox";
+      check.dataset.quantity = quantity;
       check.setAttribute("aria-label", "Sertakan " + label);
       if (dishes.length > 1 || requiresChoice) select.add(new Option("Pilih varian", ""));
       for (const dish of dishes) select.add(new Option(dish.name + " · " + money(dish.price), dish.id));
@@ -386,20 +458,22 @@ function renderReview(detections, example) {
 }
 
 function checkedDetections() {
-  return [...byId("detections").querySelectorAll("input:checked")].map(check =>
-    menu.get(Number(check.parentElement.querySelector("select").value)));
+  return [...byId("detections").querySelectorAll("input:checked")].map(check => ({
+    dish: menu.get(Number(check.parentElement.querySelector("select").value)),
+    quantity: Number(check.dataset.quantity),
+  })).filter(({ dish }) => dish);
 }
 
 function updateReviewButton() {
-  byId("add-detections").disabled = verifySave || !checkedDetections().length;
+  byId("add-detections").disabled = scanning || verifySave || !checkedDetections().length;
 }
 
 byId("review-form").onsubmit = event => {
   event.preventDefault();
-  if (verifySave) return;
+  if (scanning || verifySave) return;
   let added = 0;
-  for (const dish of checkedDetections()) {
-    if (addDish(dish)) added++;
+  for (const { dish, quantity } of checkedDetections()) {
+    added += addDish(dish, quantity);
   }
   closeReview();
   renderCart();
@@ -460,11 +534,11 @@ function dishButton(dish) {
 }
 byId("menu-search").oninput = renderMenu;
 
-function addDish(dish) {
+function addDish(dish, portions = 1) {
   const quantity = cart.get(dish.id)?.quantity ?? 0;
-  if (quantity >= 99) return false;
-  cart.set(dish.id, { dish, quantity: quantity + 1 });
-  return true;
+  const added = Math.min(portions, 99 - quantity);
+  if (added > 0) cart.set(dish.id, { dish, quantity: quantity + added });
+  return added;
 }
 
 function orderTotals(subtotal) {
@@ -844,6 +918,11 @@ const dailyQueue = initDailyQueue({
     if (view === "riwayat") void loadHistory();
   },
 });
+try {
+  prefersGemini = localStorage.getItem(scanPreferenceKey) === "gemini";
+} catch {
+  // Start with the default scanner when browser storage is unavailable.
+}
 restoreCart();
 navigate();
 renderCart();

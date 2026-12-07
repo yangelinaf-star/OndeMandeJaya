@@ -58,7 +58,11 @@
               <header class="card-head">
                 <span class="tile-icon"><svg class="icon"><use href="#i-scan"/></svg></span>
                 <div><h2 id="scanner-title">Pindai hidangan</h2><p>Arahkan kamera agar seluruh piring terlihat.</p></div>
-                <span class="mode" id="scan-mode" hidden></span>
+                <select class="mode scan-mode-select" id="scan-mode" aria-label="Model pemindaian" aria-describedby="gemini-note" hidden>
+                  <option id="scan-mode-local" value="local">YOLO</option>
+                  <option id="scan-mode-gemini" value="gemini">Gemini</option>
+                  <option id="scan-mode-manual" value="manual" disabled hidden>Mode manual</option>
+                </select>
               </header>
               <div class="scan-stage">
                 <div class="viewfinder" id="viewfinder">
@@ -74,7 +78,11 @@
                   </header>
                   <form id="review-form">
                     <div class="detection-list" id="detections"></div>
-                    <div class="review-actions"><a class="text-button" href="#menu">Buka daftar menu</a><button class="button primary" id="add-detections" type="submit">Tambah ke pesanan</button></div>
+                    <div class="review-actions">
+                      <a class="text-button" href="#menu">Buka daftar menu</a>
+                      <button class="button secondary" id="retry-gemini" type="button" hidden>Coba Gemini</button>
+                      <button class="button primary" id="add-detections" type="submit">Tambah ke pesanan</button>
+                    </div>
                   </form>
                 </section>
                 <div class="scan-controls">

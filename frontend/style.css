@@ -63,6 +63,8 @@ h2 { font-size: 19px; color: var(--ink); line-height: 1.2; letter-spacing: -.025
 .count, .mode { padding: 6px 10px; }
 .mode { color: #356044; background: var(--green-tint); }
 .mode[data-state="manual"] { color: #765823; background: var(--sand); }
+.mode.scan-mode-select { min-height: 40px; max-width: 126px; border: 1px solid #d5e4d6; font-size: 12px; cursor: pointer; }
+.mode.scan-mode-select:disabled { cursor: default; }
 .scanner { container-type: inline-size; }
 .scan-stage { display: grid; align-items: start; margin: 0 21px 12px; }
 .scan-stage:has(.detection:not([hidden])) { gap: 14px; }
