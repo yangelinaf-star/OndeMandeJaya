@@ -9,10 +9,15 @@ from database import (
 )
 
 from pricing import calculate_price
+from recognition import InvalidPhoto, MAX_PHOTO_BYTES, model_available, predict_photo
 
 
 app = Flask(__name__)
 CORS(app)
+
+# Initialise DB on startup
+with app.app_context():
+    initialize_database()
 
 
 # =========================
@@ -36,7 +41,7 @@ def get_menu():
     conn = get_connection()
     cursor = conn.cursor()
 
-    cursor.execute("SELECT * FROM menu ORDER BY name")
+    cursor.execute("SELECT * FROM menu WHERE is_active = 1 ORDER BY name")
 
     menus = [dict(row) for row in cursor.fetchall()]
 
@@ -201,6 +206,62 @@ def checkout():
 
     except ValueError as error:
         return jsonify({"error": str(error)}), 400
+
+
+# =========================
+# PHOTO RECOGNITION
+# =========================
+
+@app.get("/api/recognize")
+def recognition_status():
+    return jsonify({"available": model_available()})
+
+
+@app.post("/api/recognize")
+def recognize():
+    too_large = "Ukuran foto maksimal 8 MB."
+    if request.content_length is not None and request.content_length > MAX_PHOTO_BYTES:
+        return jsonify({"error": too_large}), 413
+
+    photo = request.stream.read(MAX_PHOTO_BYTES + 1)
+    if len(photo) > MAX_PHOTO_BYTES:
+        return jsonify({"error": too_large}), 413
+    if not photo:
+        return jsonify({"error": "Pilih foto JPG, PNG, atau WebP."}), 400
+    if not model_available():
+        return jsonify({"error": "Model AI belum tersedia di server."}), 503
+
+    try:
+        return jsonify({"detections": predict_photo(photo)})
+    except InvalidPhoto as error:
+        return jsonify({"error": str(error)}), 400
+    except Exception:
+        app.logger.exception("Photo recognition failed")
+        return jsonify({"error": "Model AI gagal memindai foto. Coba lagi atau pilih menu secara manual."}), 503
+
+
+@app.route("/api/mock-recognize", methods=["POST"])
+def mock_recognize():
+    """
+    Demo-mode recognition endpoint used by the frontend when no AI model is set.
+    Receives ?sample=<dish name> and returns { "dishId": <id> } so the frontend
+    can look up the dish in the live menu.
+    """
+    sample_name = request.args.get("sample", "").strip()
+
+    if not sample_name:
+        return jsonify({"dishId": None})
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT id FROM menu WHERE name = ? AND is_active = 1",
+        (sample_name,)
+    )
+    row = cursor.fetchone()
+    conn.close()
+
+    return jsonify({"dishId": row["id"] if row else None})
 
 
 # =========================

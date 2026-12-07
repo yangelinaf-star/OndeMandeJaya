@@ -4,6 +4,7 @@ const modelUrl = new URL("./models/best.onnx", import.meta.url).href;
 const manifestUrl = new URL("./models/manifest.json", import.meta.url).href;
 const runtimeDirectory = new URL("./runtime/", import.meta.url).href;
 const runtimeUrl = runtimeDirectory + "ort.wasm.min.mjs";
+const geminiScanPath = "/api/gemini-scan";
 const confidenceThreshold = 0.25;
 const overlapThreshold = 0.7;
 const maxDetections = 30;
@@ -24,7 +25,18 @@ const menuMatches = {
 };
 let scanner;
 
-export async function recognitionStatus() {
+async function apiRecognizes(path) {
+  const status = await requestJson(path, { timeout: 3000 }).catch(() => null);
+  return status?.available === true;
+}
+
+export async function recognitionStatus({ checkGemini = true } = {}) {
+  if (checkGemini && await apiRecognizes(geminiScanPath)) return "gemini";
+  if (await apiRecognizes("/api/recognize")) return "server";
+  return (await browserModelAvailable()) ? "browser" : null;
+}
+
+async function browserModelAvailable() {
   if (!globalThis.Worker || !globalThis.WebAssembly || !globalThis.createImageBitmap) return false;
   const assets = [manifestUrl, modelUrl, runtimeUrl,
     runtimeDirectory + "ort-wasm-simd-threaded.mjs",
@@ -52,13 +64,38 @@ async function loadScanner() {
   return { runtime, model, session };
 }
 
-async function photoInput(image, size) {
-  let photo;
+async function decodePhoto(image) {
   try {
-    photo = await createImageBitmap(image);
+    return await createImageBitmap(image);
   } catch {
     throw new Error("Foto tidak dapat dibaca. Pilih foto JPG, PNG, atau WebP.");
   }
+}
+
+async function prepareGeminiPhoto(image) {
+  if (!globalThis.createImageBitmap) return image;
+  const photo = await decodePhoto(image);
+  try {
+    const scale = Math.min(1, 1280 / Math.max(photo.width, photo.height));
+    if (scale === 1 && image.type === "image/jpeg" && image.size <= 256 * 1024) return image;
+
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(photo.width * scale));
+    canvas.height = Math.max(1, Math.round(photo.height * scale));
+    const context = canvas.getContext("2d", { alpha: false });
+    if (!context) return image;
+    context.fillStyle = "#ffffff";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(photo, 0, 0, canvas.width, canvas.height);
+    const jpeg = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.85));
+    return jpeg?.size && (scale < 1 || jpeg.size < image.size) ? jpeg : image;
+  } finally {
+    photo.close();
+  }
+}
+
+async function photoInput(image, size) {
+  const photo = await decodePhoto(image);
   try {
     if (photo.width * photo.height > 36_000_000) throw new Error("Ukuran foto maksimal 36 megapiksel.");
     const canvas = document.createElement("canvas");
@@ -91,7 +128,7 @@ function overlap(first, second) {
   return intersection / (first.area + second.area - intersection);
 }
 
-function readDetections(output, labels, menu) {
+function readDetections(output, labels) {
   const [batch, channels, proposals] = output.dims;
   if (batch !== 1 || channels < 4 + labels.length || !proposals) throw new Error("Unexpected YOLO output shape");
   const values = output.data;
@@ -125,9 +162,12 @@ function readDetections(output, labels, menu) {
     if (kept.length === maxDetections) break;
   }
 
+  return kept.map(({ category, confidence }) => ({ className: labels[category], confidence }));
+}
+
+function matchMenu(detections, menu) {
   const idsByName = new Map([...menu.values()].map(dish => [dish.name, dish.id]));
-  return kept.map(({ category, confidence }) => {
-    const name = labels[category];
+  return detections.map(({ className: name, confidence }) => {
     const matches = Object.hasOwn(menuMatches, name) ? menuMatches[name] : [];
     return {
       label: name.replaceAll("_", " ").replace(/\b\w/g, letter => letter.toUpperCase()),
@@ -138,7 +178,32 @@ function readDetections(output, labels, menu) {
   });
 }
 
-export async function recognize(image, menu) {
+export async function recognize(image, menu, mode, signal) {
+  if (mode === "gemini") {
+    const photo = await prepareGeminiPhoto(image);
+    signal?.throwIfAborted();
+    const timeout = AbortSignal.timeout(45000);
+    const { detections } = await requestJson(geminiScanPath, {
+      method: "POST", body: photo, headers: { "Content-Type": "application/octet-stream" },
+      signal: signal && AbortSignal.any ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    return detections;
+  }
+  if (mode === "server") {
+    try {
+      const { detections } = await requestJson("/api/recognize", {
+        method: "POST", body: image, timeout: 60000,
+      });
+      return matchMenu(detections, menu);
+    } catch (error) {
+      if (![404, 405, 502, 503, 504].includes(error.status) || !(await browserModelAvailable())) throw error;
+    }
+  }
+
+  return recognizeInBrowser(image, menu);
+}
+
+async function recognizeInBrowser(image, menu) {
   scanner ??= loadScanner();
   let loaded;
   try {
@@ -154,7 +219,7 @@ export async function recognize(image, menu) {
   try {
     const output = await session.run({ [session.inputNames[0]]: input }, [model.boxOutput]);
     boxOutput = output[model.boxOutput];
-    return readDetections(boxOutput, model.labels, menu);
+    return matchMenu(readDetections(boxOutput, model.labels), menu);
   } catch {
     throw new Error("Foto gagal dipindai. Coba foto lain atau pilih menu secara manual.");
   } finally {

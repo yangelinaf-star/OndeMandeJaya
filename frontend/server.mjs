@@ -2,6 +2,7 @@ import http from "node:http";
 import https from "node:https";
 import { open } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
+import { handleGeminiScan } from "./gemini.mjs";
 
 const port = Number(process.env.PORT || 5173);
 const host = process.env.HOST || "localhost";
@@ -11,9 +12,14 @@ const backend = backendUrl.protocol === "https:" ? https : http;
 const files = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
   ["/index.html", ["index.html", "text/html; charset=utf-8"]],
+  ["/manifest.webmanifest", ["manifest.webmanifest", "application/manifest+json; charset=utf-8"]],
+  ["/icons/icon-192.png", ["icons/icon-192.png", "image/png"]],
+  ["/icons/icon-512.png", ["icons/icon-512.png", "image/png"]],
+  ["/icons/apple-touch-icon.png", ["icons/apple-touch-icon.png", "image/png"]],
   ["/style.css", ["style.css", "text/css; charset=utf-8"]],
   ["/app.js", ["app.js", "text/javascript; charset=utf-8"]],
   ["/menu.js", ["menu.js", "text/javascript; charset=utf-8"]],
+  ["/daily-queue.js", ["daily-queue.js", "text/javascript; charset=utf-8"]],
   ["/recognition.js", ["recognition.js", "text/javascript; charset=utf-8"]],
   ["/sample-padang.jpg", ["sample-padang.jpg", "image/jpeg"]],
   ["/models/best.onnx", ["models/best.onnx", "application/octet-stream"]],
@@ -52,6 +58,10 @@ function proxyToBackend(req, res, url) {
 
 http.createServer(async (request, response) => {
   const url = new URL(request.url, "http://localhost");
+  if (url.pathname === "/api/gemini-scan") {
+    await handleGeminiScan(request, response, backendUrl);
+    return;
+  }
   if (url.pathname.startsWith("/api/")) {
     proxyToBackend(request, response, url);
     return;
